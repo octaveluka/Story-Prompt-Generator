@@ -1,45 +1,58 @@
-# [Project name]
+# StoryboardGen
 
-_Replace the heading above with the project's name, and this line with one sentence describing what this app does for users._
+Transforme des lyrics ou du texte en 20 scènes visuelles générées par IA — images de personnage éditées + prompts d'animation — livrés dans un fichier ZIP.
 
 ## Run & Operate
 
-- `pnpm --filter @workspace/api-server run dev` — run the API server (port 5000)
+- `pnpm --filter @workspace/api-server run dev` — run the API server (port 8080)
+- `pnpm --filter @workspace/storyboard-gen run dev` — run the frontend (port 19662)
 - `pnpm run typecheck` — full typecheck across all packages
-- `pnpm run build` — typecheck + build all packages
 - `pnpm --filter @workspace/api-spec run codegen` — regenerate API hooks and Zod schemas from the OpenAPI spec
-- `pnpm --filter @workspace/db run push` — push DB schema changes (dev only)
-- Required env: `DATABASE_URL` — Postgres connection string
 
 ## Stack
 
 - pnpm workspaces, Node.js 24, TypeScript 5.9
-- API: Express 5
-- DB: PostgreSQL + Drizzle ORM
-- Validation: Zod (`zod/v4`), `drizzle-zod`
-- API codegen: Orval (from OpenAPI spec)
-- Build: esbuild (CJS bundle)
+- API: Express 5 + multer (file upload) + jszip (ZIP generation)
+- Frontend: React + Vite + Tailwind + shadcn/ui
+- AI Text: https://delfaapiai.vercel.app/ai/copilot
+- AI Images: https://gem-tw6a.onrender.com/generate + /edit
+- Build: esbuild (API), Vite (frontend)
 
 ## Where things live
 
-_Populate as you build — short repo map plus pointers to the source-of-truth file for DB schema, API contracts, theme files, etc._
+- `artifacts/api-server/src/routes/jobs.ts` — all job logic (lyrics splitting, image generation, ZIP)
+- `artifacts/storyboard-gen/src/pages/Home.tsx` — full frontend workflow
+- `lib/api-spec/openapi.yaml` — API contract (source of truth)
+- `lib/api-client-react/` — generated React Query hooks
+- `lib/api-zod/` — generated Zod schemas
 
 ## Architecture decisions
 
-_Populate as you build — non-obvious choices a reader couldn't infer from the code (3-5 bullets)._
+- Jobs stored in-memory (Map) — stateless, no DB needed. Lost on restart. Fine for this use case.
+- Job images stored on disk at `dist/job-images/<jobId>/` — ephemeral on Render free tier.
+- In production, the API server also serves the built React frontend (single Render service).
+- Images generated in batches of 5 (parallel) using the `/edit` endpoint with the character as base.
+- Animation prompts written as plain paragraphs (no labels) in `animation_prompts.txt` inside the ZIP.
 
-## Product
+## Déploiement Render
 
-_Describe the high-level user-facing capabilities of this app once they exist._
+Le projet est prêt pour Render via `render.yaml` à la racine.
 
-## User preferences
+**Étapes :**
+1. Push le code sur GitHub
+2. Sur [render.com](https://render.com) → New → Blueprint
+3. Connecter le repo GitHub → Render lit `render.yaml` automatiquement
+4. Le service `storyboard-gen` se crée avec toutes les variables d'environnement
+5. Le build installe les dépendances, build le frontend, build l'API, puis démarre
 
-_Populate as you build — explicit user instructions worth remembering across sessions._
+**Commandes Render (auto via render.yaml) :**
+- Build : `pnpm install --frozen-lockfile && BASE_PATH=/ pnpm --filter @workspace/storyboard-gen run build && pnpm --filter @workspace/api-server run build`
+- Start : `node --enable-source-maps artifacts/api-server/dist/index.mjs`
+- Health check : `/api/healthz`
+- Variables : `NODE_ENV=production`, `PORT=10000`
 
 ## Gotchas
 
-_Populate as you build — sharp edges, "always run X before Y" rules._
-
-## Pointers
-
-- See the `pnpm-workspace` skill for workspace structure, TypeScript setup, and package details
+- Le frontend Vite a besoin de `BASE_PATH` et `PORT` à l'exécution (dev) mais seulement `BASE_PATH` au build (prod).
+- Les ports 8080 / 19662 sont parfois bloqués par d'anciens processus — les scripts `dev` font automatiquement `fuser -k` avant de démarrer.
+- Ne pas appeler `pnpm run dev` à la racine — pas de script root `dev` par design.

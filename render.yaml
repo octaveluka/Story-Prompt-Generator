@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: storyboard-gen
+    env: node
+    plan: free
+    region: frankfurt
+    buildCommand: pnpm install --frozen-lockfile && BASE_PATH=/ pnpm --filter @workspace/storyboard-gen run build && pnpm --filter @workspace/api-server run build
+    startCommand: node --enable-source-maps artifacts/api-server/dist/index.mjs
+    healthCheckPath: /api/healthz
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: 10000
