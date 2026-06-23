@@ -6,17 +6,16 @@ import { randomUUID } from "crypto";
 import path from "path";
 import fs from "fs";
 import { logger } from "../lib/logger";
-import { CreateJobBody } from "@workspace/api-zod";
 
 const router = Router();
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
 const TEXT_AI_URL = "https://delfaapiai.vercel.app/ai/copilot";
-const IMAGE_GEN_URL = "https://gem-tw6a.onrender.com/generate";
 const IMAGE_EDIT_URL = "https://gem-tw6a.onrender.com/edit";
+const IMAGE_GEN_URL = "https://gem-tw6a.onrender.com/generate";
 
-const IMAGES_DIR = path.join(process.cwd(), "dist", "job-images");
-if (!fs.existsSync(IMAGES_DIR)) fs.mkdirSync(IMAGES_DIR, { recursive: true });
+const JOBS_DIR = path.join(process.cwd(), "dist", "jobs");
+if (!fs.existsSync(JOBS_DIR)) fs.mkdirSync(JOBS_DIR, { recursive: true });
 
 interface Scene {
   index: number;
@@ -28,21 +27,61 @@ interface Scene {
 
 interface Job {
   id: string;
-  status: "processing_prompts" | "ready_for_character" | "generating_images" | "done" | "error";
+  status: "processing_prompts" | "generating_images" | "done" | "error";
   progress: number;
   total: number;
   scenes: Scene[];
   errorMessage: string | null;
   createdAt: string;
-  characterBuffer?: Buffer;
 }
 
 const jobs = new Map<string, Job>();
 
+function jobDir(id: string) {
+  return path.join(JOBS_DIR, id);
+}
+function stateFile(id: string) {
+  return path.join(jobDir(id), "state.json");
+}
+function charFile(id: string) {
+  return path.join(jobDir(id), "character.jpg");
+}
+function imgFile(id: string, index: number) {
+  return path.join(jobDir(id), "images", `scene_${String(index).padStart(2, "0")}.jpg`);
+}
+
+function saveJob(job: Job) {
+  try {
+    const dir = jobDir(job.id);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(stateFile(job.id), JSON.stringify(job, null, 2));
+  } catch (e) {
+    logger.warn({ err: e, jobId: job.id }, "Failed to persist job state");
+  }
+}
+
+function loadAllJobs() {
+  try {
+    if (!fs.existsSync(JOBS_DIR)) return;
+    for (const id of fs.readdirSync(JOBS_DIR)) {
+      const sf = path.join(JOBS_DIR, id, "state.json");
+      if (fs.existsSync(sf)) {
+        const job = JSON.parse(fs.readFileSync(sf, "utf-8")) as Job;
+        jobs.set(job.id, job);
+      }
+    }
+    logger.info({ count: jobs.size }, "Loaded persisted jobs from disk");
+  } catch (e) {
+    logger.warn({ err: e }, "Failed to load persisted jobs");
+  }
+}
+
+loadAllJobs();
+
 async function callTextAI(message: string): Promise<string> {
   const res = await axios.get(TEXT_AI_URL, {
     params: { message, model: "default" },
-    timeout: 60000,
+    timeout: 90000,
   });
   const data = res.data;
   if (typeof data === "string") return data;
@@ -53,30 +92,28 @@ async function callTextAI(message: string): Promise<string> {
   return JSON.stringify(data);
 }
 
-async function processLyrics(jobId: string, lyrics: string): Promise<void> {
+async function processLyricsAndGenerate(jobId: string, lyrics: string): Promise<void> {
   const job = jobs.get(jobId);
   if (!job) return;
 
   try {
-    const splitPrompt = `You are a creative director. I will give you a text (lyrics or prose). Split it into exactly 20 sections, distributing the content as evenly as possible. For each section, generate:
-1. An image prompt (vivid, cinematic, visual description of the scene — no character description, just environment/action/mood/lighting)
-2. An animation prompt in English (camera movement, motion, timing — pure animation direction, no labels, just the instruction)
+    const prompt =
+      `You are a creative director. Split this text into exactly 20 sections. ` +
+      `For each section generate:\n` +
+      `1. imagePrompt: vivid cinematic visual description (environment/action/mood/lighting, no character description)\n` +
+      `2. animationPrompt: English camera/motion direction, pure animation instruction\n\n` +
+      `Respond ONLY in this exact JSON format (no markdown, no extra text):\n` +
+      `{"scenes":[{"index":1,"text":"...","imagePrompt":"...","animationPrompt":"..."},...]}` +
+      `\n\nText:\n${lyrics}`;
 
-Respond ONLY in this exact JSON format (no markdown, no explanation):
-{"scenes":[{"index":1,"text":"section text","imagePrompt":"image prompt","animationPrompt":"animation prompt"},...]}`
-
-    const combinedMessage = splitPrompt + "\n\nText:\n" + lyrics;
-    const response = await callTextAI(combinedMessage);
-
-    let parsed: { scenes: Array<{ index: number; text: string; imagePrompt: string; animationPrompt: string }> };
-
+    const response = await callTextAI(prompt);
     const jsonMatch = response.match(/\{[\s\S]*\}/);
     if (!jsonMatch) throw new Error("AI returned no valid JSON");
-    parsed = JSON.parse(jsonMatch[0]);
 
-    if (!parsed.scenes || !Array.isArray(parsed.scenes) || parsed.scenes.length === 0) {
-      throw new Error("AI returned no scenes");
-    }
+    const parsed: { scenes: Array<{ index: number; text: string; imagePrompt: string; animationPrompt: string }> } =
+      JSON.parse(jsonMatch[0]);
+
+    if (!parsed.scenes?.length) throw new Error("AI returned no scenes");
 
     const scenes: Scene[] = parsed.scenes.slice(0, 20).map((s, i) => ({
       index: i + 1,
@@ -92,24 +129,36 @@ Respond ONLY in this exact JSON format (no markdown, no explanation):
     }
 
     job.scenes = scenes;
-    job.status = "ready_for_character";
+    job.status = "generating_images";
     job.total = 20;
-  } catch (err: unknown) {
+    saveJob(job);
+
+    await generateImages(jobId);
+  } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    logger.error({ err, jobId }, "Failed to process lyrics");
+    logger.error({ err, jobId }, "Failed in processLyricsAndGenerate");
     job.status = "error";
-    job.errorMessage = `Failed to generate scenes: ${msg}`;
+    job.errorMessage = `Échec de la génération des scènes : ${msg}`;
+    saveJob(job);
   }
 }
 
 async function generateImages(jobId: string): Promise<void> {
   const job = jobs.get(jobId);
-  if (!job || !job.characterBuffer) return;
+  if (!job) return;
 
-  const jobImagesDir = path.join(IMAGES_DIR, jobId);
-  if (!fs.existsSync(jobImagesDir)) fs.mkdirSync(jobImagesDir, { recursive: true });
+  const charPath = charFile(jobId);
+  if (!fs.existsSync(charPath)) {
+    job.status = "error";
+    job.errorMessage = "Character image not found on disk";
+    saveJob(job);
+    return;
+  }
 
-  const characterBase64 = job.characterBuffer.toString("base64");
+  const imagesDir = path.join(jobDir(jobId), "images");
+  if (!fs.existsSync(imagesDir)) fs.mkdirSync(imagesDir, { recursive: true });
+
+  const characterBase64 = fs.readFileSync(charPath).toString("base64");
 
   const BATCH_SIZE = 5;
   for (let i = 0; i < job.scenes.length; i += BATCH_SIZE) {
@@ -126,26 +175,23 @@ async function generateImages(jobId: string): Promise<void> {
             { prompt: scene.imagePrompt, image: characterBase64, format: "jpg" },
             { responseType: "arraybuffer", timeout: 180000 }
           );
-
-          const imgPath = path.join(jobImagesDir, `scene_${String(scene.index).padStart(2, "0")}.jpg`);
-          fs.writeFileSync(imgPath, Buffer.from(res.data));
+          fs.writeFileSync(imgFile(jobId, scene.index), Buffer.from(res.data));
           scene.imageReady = true;
           currentJob.progress += 1;
-        } catch (err: unknown) {
-          logger.warn({ err, sceneIndex: scene.index, jobId }, "Image edit failed, trying generate");
+          saveJob(currentJob);
+        } catch {
           try {
             const genRes = await axios.post(
               IMAGE_GEN_URL,
               { prompt: scene.imagePrompt, ratio: "1:1", format: "jpg" },
               { responseType: "arraybuffer", timeout: 180000 }
             );
-            const imgPath = path.join(jobImagesDir, `scene_${String(scene.index).padStart(2, "0")}.jpg`);
-            fs.writeFileSync(imgPath, Buffer.from(genRes.data));
+            fs.writeFileSync(imgFile(jobId, scene.index), Buffer.from(genRes.data));
             scene.imageReady = true;
-            const currentJob2 = jobs.get(jobId);
-            if (currentJob2) currentJob2.progress += 1;
-          } catch (err2: unknown) {
-            logger.error({ err: err2, sceneIndex: scene.index, jobId }, "Image generation also failed");
+            const j2 = jobs.get(jobId);
+            if (j2) { j2.progress += 1; saveJob(j2); }
+          } catch (err2) {
+            logger.error({ err: err2, sceneIndex: scene.index, jobId }, "Image generation failed");
           }
         }
       })
@@ -155,18 +201,26 @@ async function generateImages(jobId: string): Promise<void> {
   const finalJob = jobs.get(jobId);
   if (finalJob && finalJob.status !== "error") {
     finalJob.status = "done";
+    saveJob(finalJob);
   }
 }
 
-router.post("/jobs", async (req, res) => {
-  const parsed = CreateJobBody.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: "Invalid request body" });
+router.post("/jobs", upload.single("character"), async (req, res) => {
+  const lyrics = (req.body as { lyrics?: string }).lyrics?.trim();
+  if (!lyrics) {
+    res.status(400).json({ error: "Le champ 'lyrics' est requis" });
+    return;
+  }
+  if (!req.file) {
+    res.status(400).json({ error: "L'image du personnage est requise" });
     return;
   }
 
-  const { lyrics } = parsed.data;
   const jobId = randomUUID();
+  const dir = jobDir(jobId);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(charFile(jobId), req.file.buffer);
+
   const job: Job = {
     id: jobId,
     status: "processing_prompts",
@@ -176,13 +230,13 @@ router.post("/jobs", async (req, res) => {
     errorMessage: null,
     createdAt: new Date().toISOString(),
   };
-
   jobs.set(jobId, job);
+  saveJob(job);
 
-  processLyrics(jobId, lyrics).catch((err) => {
-    logger.error({ err, jobId }, "Unhandled error in processLyrics");
+  processLyricsAndGenerate(jobId, lyrics).catch((err) => {
+    logger.error({ err, jobId }, "Unhandled error");
     const j = jobs.get(jobId);
-    if (j) { j.status = "error"; j.errorMessage = "Internal error"; }
+    if (j) { j.status = "error"; j.errorMessage = "Erreur interne"; saveJob(j); }
   });
 
   res.status(201).json(serializeJob(job));
@@ -192,59 +246,35 @@ router.get("/jobs/:jobId", (req, res) => {
   const jobId = req.params["jobId"] as string;
   const job = jobs.get(jobId);
   if (!job) {
-    res.status(404).json({ error: "Job not found" });
+    const sf = stateFile(jobId);
+    if (fs.existsSync(sf)) {
+      try {
+        const loaded = JSON.parse(fs.readFileSync(sf, "utf-8")) as Job;
+        jobs.set(jobId, loaded);
+        res.json(serializeJob(loaded));
+        return;
+      } catch { /* fall through */ }
+    }
+    res.status(404).json({ error: "Job introuvable" });
     return;
   }
-  res.json(serializeJob(job));
-});
-
-router.post("/jobs/:jobId/generate", upload.single("character"), async (req, res) => {
-  const job = jobs.get(req.params["jobId"] as string);
-  if (!job) {
-    res.status(404).json({ error: "Job not found" });
-    return;
-  }
-  if (job.status !== "ready_for_character") {
-    res.status(400).json({ error: `Job is not ready for character upload (status: ${job.status})` });
-    return;
-  }
-  if (!req.file) {
-    res.status(400).json({ error: "No character file uploaded" });
-    return;
-  }
-
-  job.characterBuffer = req.file.buffer;
-  job.status = "generating_images";
-  job.progress = 0;
-
-  generateImages(job.id).catch((err) => {
-    logger.error({ err, jobId: job.id }, "Unhandled error in generateImages");
-    const j = jobs.get(job.id);
-    if (j) { j.status = "error"; j.errorMessage = "Image generation failed"; }
-  });
-
   res.json(serializeJob(job));
 });
 
 router.get("/jobs/:jobId/download", async (req, res) => {
   const jobId = req.params["jobId"] as string;
   const job = jobs.get(jobId);
-  if (!job) {
-    res.status(404).json({ error: "Job not found" });
-    return;
-  }
-  if (job.status !== "done") {
-    res.status(400).json({ error: `Job is not done yet (status: ${job.status})` });
+  if (!job || job.status !== "done") {
+    res.status(404).json({ error: "Job non terminé ou introuvable" });
     return;
   }
 
-  const jobImagesDir = path.join(IMAGES_DIR, job.id);
   const zip = new JSZip();
 
   for (const scene of job.scenes) {
-    const imgPath = path.join(jobImagesDir, `scene_${String(scene.index).padStart(2, "0")}.jpg`);
-    if (fs.existsSync(imgPath)) {
-      zip.file(`scene_${String(scene.index).padStart(2, "0")}.jpg`, fs.readFileSync(imgPath));
+    const p = imgFile(jobId, scene.index);
+    if (fs.existsSync(p)) {
+      zip.file(`scene_${String(scene.index).padStart(2, "0")}.jpg`, fs.readFileSync(p));
     }
   }
 
@@ -258,7 +288,7 @@ router.get("/jobs/:jobId/download", async (req, res) => {
   const zipBuffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE", compressionOptions: { level: 6 } });
 
   res.setHeader("Content-Type", "application/zip");
-  res.setHeader("Content-Disposition", `attachment; filename="storyboard_${job.id.slice(0, 8)}.zip"`);
+  res.setHeader("Content-Disposition", `attachment; filename="storyboard_${jobId.slice(0, 8)}.zip"`);
   res.send(zipBuffer);
 });
 
