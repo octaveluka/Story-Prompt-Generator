@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/"
+title = "Storyboard Generator"
+version = "1.0.0"
+id = "artifacts/storyboard-gen"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 19662
+
+[services.development]
+run = "pnpm --filter @workspace/storyboard-gen run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/storyboard-gen", "run", "build" ]
+publicDir = "artifacts/storyboard-gen/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "19662"
+BASE_PATH = "/"
