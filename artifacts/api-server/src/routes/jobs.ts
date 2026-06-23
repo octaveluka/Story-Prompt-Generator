@@ -85,6 +85,8 @@ async function callTextAI(message: string): Promise<string> {
   });
   const data = res.data;
   if (typeof data === "string") return data;
+  // Primary field used by this API
+  if (data?.answer) return String(data.answer);
   if (data?.message) return String(data.message);
   if (data?.response) return String(data.response);
   if (data?.reply) return String(data.reply);
